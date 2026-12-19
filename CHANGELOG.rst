@@ -1,6 +1,13 @@
 lib_xtcp change log
 ===================
 
+UNRELEASED
+----------
+
+  * FIXED: Events of a TCP socket opened for connect() went to the
+    connection at index 0, so the connection did not complete unless it
+    was the first socket opened (lwIP callback argument not set).
+
 7.0.1
 -----
 

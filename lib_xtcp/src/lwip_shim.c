@@ -47,6 +47,10 @@ xtcp_error_int32_t shim_new_socket(unsigned client_num, xtcp_protocol_t protocol
       tcp_close(tcp_pcb);
       connection.status = XTCP_EINVAL;
       connection.value = -1;
+    } else {
+      // lwip_tcp_event() finds the connection from the callback argument.
+      // Without this, events of a client (connect) socket go to index 0.
+      tcp_arg(tcp_pcb, (void*)connection.value);
     }
   }
 
