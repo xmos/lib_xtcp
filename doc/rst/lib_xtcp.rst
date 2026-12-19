@@ -183,8 +183,9 @@ buffering and connections in the most efficient way possible for the application
 Each client will receive *event* notifications from the server to indicate that
 the server has either new data or network notifications for that client. The client then retrieves the
 event using the :c:func:`get_event` call. This returns the event type as a :c:enum:`xtcp_event_type_t`, detailed in :ref:`lib_xtcp_event_types`,
-and a connection id as an out parameter. The connection id is used to identify
-the socket that the event relates to.
+and an ID as an out parameter. Dispatch on the event type before using the ID:
+socket events identify a socket, link status events need no socket, and
+:c:member:`XTCP_DNS_RESULT` returns a lookup status code in the ID.
 
 A client will typically handle its connection to the XTCP server in the following
 manner:
@@ -228,6 +229,15 @@ as an out parameter from the :c:func:`get_event` function and as an in parameter
 Thus, the connection and event model is now different for TCP connections and UDP connections.
 Full details of both the possible events and possible commands can be found in :ref:`lib_xtcp_api`.
 See the following sections for details of handling new connections, sending and receiving data using UDP and TCP.
+
+Resolving a hostname
+--------------------
+
+:c:func:`request_host_by_name` takes a null-terminated hostname, with the terminator
+included in its length. It can immediately return an address if the resolver has one.
+An empty address means the lookup is pending or failed. Use a deadline when waiting
+for :c:member:`XTCP_DNS_RESULT`. If the event's status is ``XTCP_SUCCESS``, call
+:c:func:`request_host_by_name` again with the same hostname to retrieve the address.
 
 Creating a socket
 =================
@@ -275,7 +285,10 @@ UDP connections
 ---------------
 
 On a UDP socket, after calling :c:func:`connect` there is no `connection` event and the socket can be considered `connected` by the client and send and receive data as needed. Using the functions :c:func:`send` and :c:func:`recv`.
-And respectively, after calling :c:func:`listen` there is no `accepted` event. However, the application simply waits for data to arrive on the socket with the :c:member:`XTCP_RECV_FROM_DATA` event. Then uses the functions :c:func:`recvfrom` and :c:func:`sendto` to receive and send data.
+Incoming data on a connected UDP socket generates :c:member:`XTCP_RECV_DATA`.
+After :c:func:`listen` on an unconnected UDP socket there is no accept event.
+Incoming data generates :c:member:`XTCP_RECV_FROM_DATA`; use :c:func:`recvfrom`
+and :c:func:`sendto` to receive and send data.
 
 .. note:: From ``lib_xtcp`` v7.0.0, there is no need to call :c:func:`close` after receiving data from the UDP socket.
           This was required in previous versions of the library. Calling :c:func:`close` on a UDP socket will close the
@@ -301,6 +314,12 @@ For an indication of the sequence of events and calls please see :numref:`tcp_re
 Data is sent from the XTCP server to client as the UDP or TCP packets arrive
 from the ethernet MAC. There is buffering in the server so new incoming packets
 will be handled if there is sufficient memory.
+
+Check the signed return value of :c:func:`recv` or :c:func:`recvfrom` before
+using it as a byte count. A negative value is an error. With the lwIP backend
+an undersized receive buffer returns ``XTCP_EAGAIN`` and discards that chunk;
+retrying with a larger buffer does not recover it. TCP is a byte stream:
+parse application message boundaries independently of the receive calls.
 
 On TCP connections there is a receive `window` that is used to manage the flow of
 data. When the window is full the TCP protocol will delay further incoming packets until there is space available in the window.
@@ -359,20 +378,15 @@ If the remote host sends packets faster than the client can process them, then p
 Sending Data
 ============
 
-When sending data, the client is responsible for dividing the data
-into chunks for the server and re-transmitting the previous chunk if a
-transmission error occurs.
-Generally, the client should send data in chunks no larger than the MSS for TCP connections, and MTU (1460 bytes) for UDP connections.
+Divide outgoing data into chunks that fit the configured buffers and transport.
+Check the immediate return from :c:func:`send` or :c:func:`sendto` for negative
+errors. The current lwIP implementation returns ``XTCP_SUCCESS`` (zero) on
+success, despite the byte-count wording in the interface comments.
 
-The client sends a packet by calling the :c:func:`send` interface function. 
-On TCP connections a `resend` is done by calling :c:func:`send` function with the same data buffer as
-the previous send.
-
-After this data is sent to the server, two things can happen, shown in :numref:`tcp_send_sequence_fig`. 
-Either, the server will respond with an :c:member:`XTCP_SENT_DATA` event, in
-which case the next chunk of data can be sent. Or with an
-:c:member:`XTCP_RESEND_DATA` event in which case the client must
-re-transmit the previous chunk of data.
+On TCP connections, an :c:member:`XTCP_SENT_DATA` event reports a peer
+acknowledgement, as shown in :numref:`tcp_send_sequence_fig`. lwIP handles TCP
+retransmission. The backend does not emit :c:member:`XTCP_RESEND_DATA`; do not
+wait for that event to handle a failed send.
 
 .. _tcp_send_sequence_fig:
 
@@ -385,9 +399,6 @@ re-transmit the previous chunk of data.
 
   CLIENT -> SERVER: i_xtcp.connect()
   SERVER --> CLIENT: XTCP_NEW_CONNECTION
-
-  CLIENT -> SERVER: i_xtcp.send(1)
-  SERVER --> CLIENT: XTCP_RESEND_DATA
 
   CLIENT -> SERVER: i_xtcp.send(1)
   SERVER --> CLIENT: XTCP_SENT_DATA
@@ -437,13 +448,16 @@ and free any resources associated with it.
 
 For TCP connections, if the remote host closes the connection then the client will
 receive an :c:member:`XTCP_CLOSED` event and the client should then call
-:c:func:`close` with the connection ID.
+:c:func:`close` with the connection ID. Process earlier receive events in order
+and preserve any bytes already copied into application buffers. If another
+layer consumes those buffers, let it read the remaining bytes before reporting
+end of stream.
 
 If the client needs to immediately shutdown the connection it should call the
 :c:func:`abort` function with the connection ID. This will close the connection, sending a `reset` to the remote host if needed,
 and free any resources associated with it.
 
-If there is a problem with the connection then the client may receive a :c:member:`XTCP_TIMEOUT` event.
+If there is a problem with the connection then the client may receive a :c:member:`XTCP_TIMED_OUT` event.
 This currently happens if there is either a timeout waiting for a response from the remote host or
 if the remote host resets the connection.
 
